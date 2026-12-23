@@ -513,20 +513,37 @@ function vsText(el, f) {
   }
   // Насколько прокручено, от 0 до 1. Внутри закреплённого блока считает само закрепление
   function pinned(el) { return typeof vsPin === 'function' ? vsPin.of(el) : null; }
+  // Доля пути блока через экран. top — отсчёт от начала страницы: блок первого экрана при загрузке уже прошёл часть пути, для него ноль там, где он стоит без прокрутки
+  function passed(r, top) {
+    var H = innerHeight, v = (H - r.top) / (H + r.height), z = top ? Math.max(0, Math.min(0.99, (H - r.top - scrollY) / (H + r.height))) : 0; return (v - z) / (1 - z);
+  }
   function onScroll(move) { addEventListener('scroll', move, { passive: true }); addEventListener('resize', move); addEventListener('load', move); move(); }
   function reading(el, first) { // текст и фигура: от нижней части экрана до середины
     var r = el.getBoundingClientRect(), H = innerHeight, pin = pinned(el); if (pin) return pin();
     if (scrollY > 0 && scrollY + H >= d.documentElement.scrollHeight - 2) return 1; return (Math.min(H * 0.88, first) - r.top) / (H * 0.45 + r.height);
   }
-  function fonts(fn) { if (!d.fonts || d.fonts.status === 'loaded') return fn(); var once = function () { if (fn) { var f = fn; fn = null; f(); } }; d.fonts.ready.then(once); setTimeout(once, 1500); }
+  // Ждёт шрифты именно этих элементов: пока страница не разложена, document.fonts.status отвечает «loaded», хотя загрузка ещё не началась. Дольше полутора секунд не ждёт, а если шрифт пришёл позже, зовёт late
+  function fonts(els, fn, late) {
+    var need = {}, wait = [], came = false;
+    if (d.fonts && d.fonts.load) els.forEach(function (el) {
+      [el].concat(all('*', el)).forEach(function (x) {
+        var t = Array.prototype.map.call(x.childNodes, function (n) { return n.nodeType === 3 ? n.data : ''; }).join('').trim(); if (!t) return;
+        var c = getComputedStyle(x), k = [c.fontStyle, c.fontWeight, c.fontSize, c.fontFamily].join(' '); need[k] = (need[k] || '') + t + (c.textTransform === 'none' ? '' : t.toUpperCase());
+      });
+    });
+    Object.keys(need).forEach(function (k) { try { if (!d.fonts.check(k, need[k])) wait.push(d.fonts.load(k, need[k]).then(function (l) { if (l.length) came = true; }, function () {})); } catch (e) { /* такой шрифт браузер не разобрал */ } });
+    if (!wait.length) return fn();
+    var timer = setTimeout(function () { timer = 0; fn(); }, 1500);
+    Promise.all(wait).then(function () { if (timer) { clearTimeout(timer); fn(); } else if (came && late) late(); });
+  }
   // Текст по буквам, словам и строкам
   function onText(el, f) {
     if (typeof vsText !== 'function') return; var t = null, w = innerWidth, on = false, late;
     if (f.run === 'scroll') {
       var first = 0, move = function () { if (t) t.seek(reading(el, first)); }, build = function () { if (t) t.stop(); w = innerWidth; first = el.getBoundingClientRect().top + scrollY; t = vsText(el, f); move(); };
-      fonts(function () { build(); onScroll(move); addEventListener('resize', function () { if (innerWidth !== w) { clearTimeout(late); late = setTimeout(build, 150); } }); }); return;
+      fonts([el], function () { build(); onScroll(move); addEventListener('resize', function () { if (innerWidth !== w) { clearTimeout(late); late = setTimeout(build, 150); } }); }, build); return;
     }
-    var go = function () { fonts(function () { el.classList.add('fx-on'); w = innerWidth; if (t) t.stop(); t = vsText(el, f); t.end = function () { t = null; }; }); };
+    var go = function () { fonts([el], function () { el.classList.add('fx-on'); w = innerWidth; if (t) t.stop(); t = vsText(el, f); t.end = function () { t = null; }; }, function () { if (t) t.stop(); }); };
     addEventListener('resize', function () { if (t && innerWidth !== w) t.stop(); }); if (f.run === 'load') return go();
     new IntersectionObserver(function (es, io) {
       var e = es[es.length - 1], near = e.isIntersecting && (e.intersectionRatio >= 0.3 || e.intersectionRect.height > innerHeight * 0.2);
@@ -545,17 +562,28 @@ function vsText(el, f) {
   // Шкала времени: несколько элементов, один запуск
   function onLine(el, f) {
     var pick = function (to) { if (!to) return [el]; if (to[0] !== '@') return targets(el, { target: to }); var q = '[data-m~="' + to.slice(1) + '"]', l = all(q, el); return el.matches(q) ? [el].concat(l) : l.length ? l : all(q); };
-    var run = vsLine(f.tl, pick), rest = f.tl.every(function (s) { return !Object.keys(s.q || {}).length; }), on = false; el.classList.add('fx-on'); if (!run.runs.length) return;
-    if (f.on === 'load') run.go(true);
+    var cut = typeof vsSplit === 'function' && f.tl.some(function (s) { return s.by; }), rest = f.tl.every(function (s) { return !Object.keys(s.q || {}).length; }), on = false, ready = !cut, want = false, over = false, W = innerWidth, late;
+    // слова меряем настоящим шрифтом. Пока его нет, текст стоит целым куском в начальном кадре
+    var run = vsLine(cut ? f.tl.map(function (s) { return Object.assign({}, s, { by: '' }); }) : f.tl, pick); if (!cut) el.classList.add('fx-on'); if (!run.runs.length) { el.classList.add('fx-on'); return; }
+    var go = function (v) { want = v; if (ready) run.go(v); }, move = null;
+    var arm = function () { if ((f.on === 'load' || (f.on === 'view' && !f.repeat)) && rest) run.runs[0].onfinish = function () { over = true; run.stop(); }; }; // всё вернулось к своим стилям: отпускаем элементы
+    if (cut) {
+      var build = function () { // ширина слов записана в пикселях: новый шрифт или другая ширина окна — режем заново, с того же места
+        if (over) return; var t = run.now(), a = run.runs[0], live = a.playState === 'running', dir = a.playbackRate > 0; W = innerWidth;
+        run.stop(); run = vsLine(f.tl, pick); arm(); run.seek(t); if (live) run.go(dir); if (move) move();
+      };
+      fonts(f.tl.filter(function (s) { return s.by; }).reduce(function (l, s) { return l.concat(pick(s.to || '')); }, []), function () { ready = true; build(); el.classList.add('fx-on'); if (want) run.go(true); }, build);
+      addEventListener('resize', function () { if (ready && innerWidth !== W) { clearTimeout(late); late = setTimeout(build, 150); } });
+    } else arm();
+    if (f.on === 'load') go(true);
     if (f.on === 'view') new IntersectionObserver(function (es, io) {
       var e = es[es.length - 1], near = e.isIntersecting && (e.intersectionRatio >= 0.2 || e.intersectionRect.height > innerHeight * 0.3);
-      if (near && !on) { on = true; run.go(true); if (!f.repeat) io.disconnect(); } else if (!e.isIntersecting && on) { on = false; run.seek(0); }
+      if (near && !on) { on = true; go(true); if (!f.repeat) io.disconnect(); } else if (!e.isIntersecting && on) { on = want = false; run.seek(0); }
     }, { threshold: [0, 0.05, 0.1, 0.2, 0.3, 0.5] }).observe(el);
-    if ((f.on === 'load' || (f.on === 'view' && !f.repeat)) && rest) run.runs[0].onfinish = run.stop; // всё вернулось к своим стилям: отпускаем элементы
-    if (f.on === 'click') el.addEventListener('click', function () { on = !on; run.go(on); });
-    if (f.on === 'hover') { el.addEventListener('mouseenter', function () { run.go(true); }); el.addEventListener('mouseleave', function () { run.go(false); }); }
+    if (f.on === 'click') el.addEventListener('click', function () { on = !on; go(on); });
+    if (f.on === 'hover') { el.addEventListener('mouseenter', function () { go(true); }); el.addEventListener('mouseleave', function () { go(false); }); }
     if (f.on === 'scroll') {
-      var pin = pinned(el); onScroll(function () { var r = el.getBoundingClientRect(); run.seek((pinned(el) && pin ? pin() : (innerHeight - r.top) / (innerHeight + r.height)) * run.total); });
+      var pin = pinned(el); move = function () { var r = el.getBoundingClientRect(); run.seek((pinned(el) && pin ? pin() : passed(r, f.top)) * run.total); }; onScroll(move);
     }
   }
   // закрепление меняет высоту страницы, поэтому первым
@@ -583,7 +611,7 @@ function vsText(el, f) {
       if (f.on === 'scroll') {
         var a = el.animate([frame(f.p, f.q), frame(f.q, f.p)], { duration: 1000, fill: 'both' }); a.pause();
         var move = function () {
-          var r = el.parentElement.getBoundingClientRect(), pin = pinned(el), v = pin ? pin() : (innerHeight - r.top) / (innerHeight + r.height);
+          var r = el.parentElement.getBoundingClientRect(), pin = pinned(el), v = pin ? pin() : passed(r, f.top);
           a.currentTime = Math.max(0, Math.min(1, v)) * 999;
         };
         addEventListener('scroll', move, { passive: true }); addEventListener('resize', move); move();
